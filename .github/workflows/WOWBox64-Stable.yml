@@ -1,0 +1,202 @@
+name: Build WOWBox64 (Stable)
+
+on:
+  workflow_dispatch:
+    inputs:
+      box64_ref:
+        description: "box64 release tag to build (e.g. v0.4.5-1). Leave empty to use the latest release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-release:
+    name: Resolve box64 release
+    runs-on: ubuntu-latest
+    outputs:
+      box64_ref: ${{ steps.resolve.outputs.box64_ref }}
+      version: ${{ steps.resolve.outputs.version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Resolve box64 release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOX64_REF_INPUT: ${{ github.event.inputs.box64_ref }}
+        run: |
+          set -euo pipefail
+          BOX64_REF="$BOX64_REF_INPUT"
+          if [ -z "$BOX64_REF" ]; then
+            BOX64_REF=$(gh api repos/ptitSeb/box64/releases/latest --jq '.tag_name')
+          fi
+          if [ -z "$BOX64_REF" ]; then
+            echo "::error::Could not resolve a box64 release tag"
+            exit 1
+          fi
+          VERSION="${BOX64_REF#v}"
+          RELEASE_TAG="WOWBox64-${VERSION}"
+          echo "box64_ref=$BOX64_REF" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Building box64 release **$BOX64_REF** (version $VERSION) into **$RELEASE_TAG**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ensure version release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          BOX64_REF: ${{ steps.resolve.outputs.box64_ref }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "WOWBox64 $VERSION" \
+              --notes "WOWBox64 $VERSION built from box64 $BOX64_REF (https://github.com/ptitSeb/box64/releases/tag/$BOX64_REF)."
+          fi
+
+  build-wowbox64:
+    name: Build WOWBox64 (MinGW)
+    needs: resolve-release
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.resolve-release.outputs.version }}
+      BOX64_REF: ${{ needs.resolve-release.outputs.box64_ref }}
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
+    steps:
+      - name: Checkout box64 (release)
+        uses: actions/checkout@v4
+        with:
+          repository: ptitSeb/box64
+          ref: ${{ needs.resolve-release.outputs.box64_ref }}
+          path: source
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Get commit info
+        run: |
+          git config --global --add safe.directory '*'
+          cd source
+          echo "COMMIT_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git cmake make python3 wget tar ccache
+
+      - name: Cache llvm-mingw
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: llvm-mingw-20240619-ucrt-ubuntu-20.04-x86_64
+          key: llvm-mingw-20240619
+
+      - name: Setup Toolchain
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          LLVM_MINGW_VERSION=20240619
+          wget -q https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz
+          tar -xf llvm-mingw-*.tar.xz
+          rm llvm-mingw-*.tar.xz
+
+      - name: Set Toolchain Environment
+        run: |
+          echo "MINGW_PATH=$PWD/$(ls -d llvm-mingw-* | head -n 1)/bin" >> $GITHUB_ENV
+
+      - name: Setup ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-wowbox64-stable-${{ needs.resolve-release.outputs.box64_ref }}
+          restore-keys: |
+            ccache-wowbox64-stable-
+
+      - name: Configure ccache
+        run: |
+          mkdir -p .ccache
+          echo "CCACHE_DIR=$PWD/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=500M" >> $GITHUB_ENV
+
+      - name: Clone and Patch
+        run: |
+          cd source
+          echo -e '\nint __mingw_vsprintf(char* buffer, const char* format, va_list args) { return vsprintf(buffer, format, args);\n}' >> wine/common/crt.c
+          echo -e '\nint strcasecmp(const char *s1, const char *s2);\nint (*__imp__stricmp)(const char *, const char *) = strcasecmp;\n' >> wine/common/crt.c
+          # Skip the glibc/musl layout checks in LibcChecks.cmake: the top level is
+          # cross-compiled to aarch64-w64-mingw32 (no glibc headers), and only the
+          # wowbox64 ExternalProject is built, so these checks are irrelevant.
+          python3 - <<'PY'
+          import io
+          p = 'CMakeLists.txt'
+          s = io.open(p, encoding='utf-8').read()
+          old = 'include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcChecks.cmake)'
+          new = ('if(NOT WOWBOX64_MINGW_ONLY)\n'
+                 '    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcChecks.cmake)\n'
+                 'endif()')
+          if old not in s:
+              raise SystemExit('LibcChecks include line not found')
+          io.open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          PY
+
+      - name: Apply Local Controller Fix Patch
+        run: |
+          cd source
+          wget -q "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patch/pipetto-controller-fix.patch" -O my-patch.patch
+          patch -p1 < my-patch.patch || true
+
+      - name: Configure and Build
+        run: |
+          export PATH=$PATH:${{ env.MINGW_PATH }}
+          mkdir build
+          cd build
+          cmake ../source \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER=aarch64-w64-mingw32-gcc \
+            -DWOW64=1 \
+            -DARM_DYNAREC=1 \
+            -DWOWBOX64_MINGW_ONLY=1 \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(nproc) wowbox64
+
+      - name: Show ccache stats
+        run: ccache -s
+
+      - name: Package
+        run: |
+          cd build/wowbox64-prefix/src/wowbox64-build
+          cat <<EOF > profile.json
+          {
+            "type": "WOWBox64",
+            "versionName": "${VERSION}",
+            "versionCode": 0,
+            "description": "WOWBox64 ${VERSION} (box64 ${BOX64_REF})\nCommit: ${COMMIT_HASH}",
+            "files": [
+              {
+                "source": "wowbox64.dll",
+                "target": "\${system32}/wowbox64.dll"
+              }
+            ]
+          }
+          EOF
+          tar -cJf "WOWBox64-${VERSION}.wcp" wowbox64.dll profile.json
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wowbox64-stable
+          path: build/wowbox64-prefix/src/wowbox64-build/WOWBox64-*.wcp
+          compression-level: 0
+
+      - name: Publish to version release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ASSET="WOWBox64-${VERSION}.wcp"
+          gh release upload "$RELEASE_TAG" "build/wowbox64-prefix/src/wowbox64-build/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published $ASSET (box64 $BOX64_REF @ $COMMIT_HASH) to $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"

@@ -290,6 +290,24 @@ jobs:
           cd source
           echo -e '\nint __mingw_vsprintf(char* buffer, const char* format, va_list args) { return vsprintf(buffer, format, args);\n}' >> wine/common/crt.c
           echo -e '\nint strcasecmp(const char *s1, const char *s2);\nint (*__imp__stricmp)(const char *, const char *) = strcasecmp;\n' >> wine/common/crt.c
+          # The top level configure is cross-compiled to aarch64-w64-mingw32, where
+          # glibc/musl headers (obstack.h, resolv.h, ...) don't exist. box64's
+          # cmake/LibcChecks.cmake fatally errors on those, but they are only used by
+          # the native Linux box64 target, which this workflow never builds (it only
+          # builds the wowbox64 ExternalProject). Guard the include so the MinGW-only
+          # configure skips those checks.
+          python3 - <<'PY'
+          import io
+          p = 'CMakeLists.txt'
+          s = io.open(p, encoding='utf-8').read()
+          old = 'include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcChecks.cmake)'
+          new = ('if(NOT WOWBOX64_MINGW_ONLY)\n'
+                 '    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcChecks.cmake)\n'
+                 'endif()')
+          if old not in s:
+              raise SystemExit('LibcChecks include line not found')
+          io.open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          PY
 
       - name: Get Version Info
         if: env.SHOULD_BUILD == 'true'
@@ -323,6 +341,7 @@ jobs:
             -DCMAKE_C_COMPILER=aarch64-w64-mingw32-gcc \
             -DWOW64=1 \
             -DARM_DYNAREC=1 \
+            -DWOWBOX64_MINGW_ONLY=1 \
             -DCMAKE_BUILD_TYPE=Release
           make -j$(nproc) wowbox64
 
