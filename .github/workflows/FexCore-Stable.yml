@@ -411,7 +411,7 @@ jobs:
           CXXFLAGS="-shared -fPIC -O2 -std=c++17 -g3 -gdwarf-4 -fno-omit-frame-pointer \
             -fasynchronous-unwind-tables -funwind-tables -mtune=generic \
             -include /tmp/bionic_shm_decl.h \
-            -Wl,-z,defs -Wl,-z,max-page-size=16384"
+            -Wl,-z,defs"
           for name in libwow64fex libarm64ecfex; do
             "$CXX" $CXXFLAGS -o "unixlibs/${name}.so" src/Source/Windows/UnixLib/FEXUnixLib.cpp
           done
